@@ -45,6 +45,13 @@ export class BluetoothConnection extends Connection {
     private ble2DataResolveFunc: ((value: Uint8Array) => void) | null = null;
 
     private readonly BLE_STOP_MSG = '##XRPSTOP##';
+    // Ctrl-C stop: give up and send BLE_STOP_MSG after this long. Measured on
+    // XRP-8ae2d / XRP-cd040 (XRP-BLE-Device docs/ctrl-c-over-ble.md): most
+    // stops take ~0.2-0.5 s, busy timer programs up to ~4 s.
+    private readonly CTRL_C_TIMEOUT_MS = 5000;
+    private readonly CTRL_C_RESEND_MS = 300;
+    private rxTail: string = '';
+    private readonly rxDecoder = new TextDecoder();
     private reconnectSuccess: boolean = true;
     private readWorkerRunning: boolean = false;
     private lastConnectCancelled: boolean = false;
@@ -469,6 +476,12 @@ export class BluetoothConnection extends Connection {
         this.reconnectSuccess = true;
         this.reconnectInProgress = false;
         this.connectionStates = ConnectionState.Busy;
+        // A new connect may be to a different XRP, or the same one with
+        // updated BLE code, so forget what the last one supported until
+        // getVersionInfo checks again (undefined = try Ctrl-C first). The
+        // reconnect after a ##XRPSTOP## reboot doesn't come through here and
+        // keeps the value: it's the same XRP.
+        this.ctrlCStopVersion = undefined;
         this.detachGattDisconnectHandler(this.bleDevice);
         this.bleDevice = device;
         this.rememberPermittedDevice(undefined, device);
@@ -712,8 +725,70 @@ export class BluetoothConnection extends Connection {
         });
     }
 
+    /**
+     * readData - also keep the last few hundred characters received, so
+     * stopWithCtrlC can watch for the REPL prompt without touching the
+     * startReaduntil/haltUntilRead state that goCommand is using at the same time.
+     */
+    protected readData(values: Uint8Array | undefined = undefined) {
+        if (values && values.length > 0) {
+            this.rxTail = (this.rxTail + this.rxDecoder.decode(values)).slice(-256);
+        }
+        super.readData(values);
+    }
+
+    /**
+     * stopWithCtrlC - stop a running program by sending Ctrl-C, like USB does.
+     * Needs Ctrl-C support in the XRP's BLE code (CTRL_C_STOP in blerepl.py).
+     * Keeps sending Ctrl-C until a REPL prompt shows up: a program whose timer
+     * callbacks keep the CPU busy can take a few tries (and up to ~4 s). The
+     * repeats can't cut the clean-up short: main.py's finally turns Ctrl-C off.
+     * @returns true if the XRP got back to a REPL prompt within CTRL_C_TIMEOUT_MS
+     */
+    private async stopWithCtrlC(): Promise<boolean> {
+        this.rxTail = '';
+        const start = Date.now();
+        while (
+            Date.now() - start < this.CTRL_C_TIMEOUT_MS &&
+            this.connectionStates === ConnectionState.Connected
+        ) {
+            // Ctrl-C alone: a '\r' first would also end an input() the program
+            // is waiting in, and the Ctrl-C would then land in its finally.
+            await this.writeToDevice('\x03');
+            const sent = Date.now();
+            while (Date.now() - sent < this.CTRL_C_RESEND_MS) {
+                // Friendly prompt, the raw REPL banner, or the raw REPL's
+                // end-of-command prompt ("\x04>"): the program is over.
+                if (
+                    this.rxTail.includes('>>> ') ||
+                    this.rxTail.includes('raw REPL; CTRL-B to exit') ||
+                    this.rxTail.includes('\x04>')
+                ) {
+                    this.connLogger.info(`BLE Ctrl-C stop took ${Date.now() - start} ms`);
+                    return true;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+        }
+        this.connLogger.info('BLE Ctrl-C stop timed out');
+        return false;
+    }
+
     public async getToREPL(): Promise<boolean> {
         this.connLogger.info('BLE getToREPL');
+
+        // STOP pressed while a program runs: stop it with Ctrl-C straight away
+        // (no prompt check; we know a program is running). This must be set
+        // before the first await, so goCommand sees it and waits for us instead
+        // of sending its own Ctrl-Cs.
+        if (this.stopRequested() && this.reconnectSuccess && this.ctrlCStopVersion !== 0) {
+            this.stopInProgress = this.stopWithCtrlC();
+            if (await this.stopInProgress) {
+                return true;
+            }
+            return this.stopWithReboot();
+        }
+
         if (await this.checkPrompt()) {
             //this.connLogger.info("BLE getToREPL: checkPrompt succeeded");
             return true;
@@ -723,10 +798,24 @@ export class BluetoothConnection extends Connection {
             //this.connLogger.info("BLE getToREPL: leaving nothing done");
             return false;
         }
-        // Need to send BLE_STOP_MSG, this causes the XRP to reboot so we need to wait for reconnect to complete.
-        // Return false so the caller does not treat the connection as finished (and dismiss the
-        // connecting spinner) until onConnected runs again after reconnect.
+
+        // Try Ctrl-C first unless we know this XRP's BLE code can't take it
+        // (0 = older firmware; undefined = not checked yet, so try).
+        if (this.ctrlCStopVersion !== 0 && (await this.stopWithCtrlC())) {
+            return true;
+        }
+
+        return this.stopWithReboot();
+    }
+
+    // Fallback: BLE_STOP_MSG, this causes the XRP to reboot so we need to wait for reconnect to complete.
+    // Return false so the caller does not treat the connection as finished (and dismiss the
+    // connecting spinner) until onConnected runs again after reconnect.
+    public isWaitingForReconnect(): boolean { return !this.reconnectSuccess; }
+
+    private async stopWithReboot(): Promise<boolean> {
         this.reconnectSuccess = false;
+        this.stopEndedInReboot = true;
         await this.writeToDevice(this.BLE_STOP_MSG);
         return false;
     }

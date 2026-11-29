@@ -1120,9 +1120,14 @@ function NavBar({ layoutref }: NavBarProps) {
         const resetRunButtonStates = () => {
             AppMgr.getInstance().on(EventType.EVENT_PROGRAM_EXECUTED, () => {
                 if (stoppingRef.current) {
-                    // BLE stop reboots and reconnects; keep the spinner until reconnect
-                    // finishes (EVENT_HIDE_BLUETOOTH_CONNECTING).
-                    if (AppMgr.getInstance().getConnectionType() !== ConnectionType.BLUETOOTH) {
+                    // A BLE stop that reboots the XRP (##XRPSTOP##) reconnects; keep the
+                    // spinner until that finishes (EVENT_HIDE_SPINNER_CONNECTING). A BLE
+                    // Ctrl-C stop doesn't reconnect, so it is done now, like USB.
+                    if (
+                        AppMgr.getInstance().getConnectionType() !== ConnectionType.BLUETOOTH ||
+                        !CommandToXRPMgr.getInstance().isWaitingForReconnect()
+                    ) {
+                        connectingSpinnerShownRef.current = false;
                         closeDialog();
                         setIsStopping(false);
                         setRunning(false);

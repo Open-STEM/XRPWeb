@@ -179,9 +179,16 @@ export class CommandToXRPMgr {
             '            break\n' +
             'except:\n' +
             '    print("ERROR EX")\n' +
-            "print(''.join(['{:02x}'.format(b) for b in machine.unique_id()]));";
+            "print(''.join(['{:02x}'.format(b) for b in machine.unique_id()]))\n" +
+            // Ctrl-C over Bluetooth support (0 = older BLE code: STOP must reboot).
+            // sys.modules, not import: importing ble.blerepl would start BLE.
+            "print('CTRLC', getattr(sys.modules.get('ble.blerepl'), 'CTRL_C_STOP', 0))";
 
         const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+
+        const ctrlCLine = hiddenLines?.find((line) => line.includes('CTRLC '));
+        const ctrlCMatch = ctrlCLine ? /CTRLC (\d+)/.exec(ctrlCLine) : null;
+        this.connection?.setCtrlCStopVersion(ctrlCMatch ? Number(ctrlCMatch[1]) : undefined);
 
         await this.connection?.getToNormal(3);
         this.BUSY = false;
@@ -555,43 +562,33 @@ export class CommandToXRPMgr {
 
         //window.setPercent(1, "Fetching filesystem...");
 
+        // Walk the on-board filesystem and print it on one line. The format is
+        // tokens joined by '/', which can't appear in a file name:
+        //   F<name> = file, D<name> = directory (its contents follow),
+        //   empty token ('//') = end of that directory.
+        // e.g. "Fmain.py/Dlib/Fa.py/DXRPLib/Fb.py///Fz.py"
+        // os.ilistdir gives each entry's type, so there is no os.stat per entry
+        // (on an RP2040 the stats were ~90% of the time), and the output is
+        // ~35% smaller than the old "parent,index,type,name;" format.
+        // Keep it a single print: the older BLE REPL can drop a 200-byte chunk
+        // when output comes in many small writes.
         const getFilesystemCmd =
-            "import os\n" +
-            //"import ujson\n" +
-            "import gc\n" +
-            "outstr = ''\n" +
+            "import os,gc\n" +
             "gc.collect()\n" +  //this is needed for the ble it seems like we run out of memory otherwise
-            "def walk(top, structure, dir):\n" +
-            "    global outstr\n" +
-            "    extend = \"\";\n" +
-            "    if top != \"\":\n" +
-            "        extend = extend + \"/\"\n" +
-
-            "    item_index = 0\n" +
-            "    structure[dir] = {}\n" +
-
-            "    for dirent in os.listdir(top):\n" +                        // Loop through and create structure of on-board FS
-            "        if(os.stat(top + extend + dirent)[0] == 32768):\n" +   // File
-            //"            print(str(count) + ',' + dir + ',' + str(item_index) + ',F,' + dirent)\n" +
-            "            outstr = outstr + dir + ',' + str(item_index) + ',F,' + dirent + ';'\n" +
-            //"            structure[dir][item_index] = {\"F\": dirent}\n" +
-            "            item_index = item_index + 1\n" +
-            "        elif(os.stat(top + extend + dirent)[0] == 16384):\n" + // Dir
-            //"            print(str(count) + ',' + dir + ',' + str(item_index) + ',D,' + dirent)\n" +
-            "            outstr = outstr + dir + ',' + str(item_index) + ',D,' + dirent + ';'\n" +
-            //"            structure[dir][item_index] = {\"D\": dirent}\n" +
-            "            item_index = item_index + 1\n" +
-            "            walk(top + extend + dirent, structure[dir], dirent)\n" +
-            "    return structure\n" +
-            "struct = {}\n" +
-            "walk(\"\", struct, \"\")\n" +
-            "print(outstr)\n";
-        //"print(walk(\"\", struct, \"\"))\n";
-        //"print(ujson.dumps(walk(\"\", struct, \"\")))\n";
+            "o=[]\n" +
+            "def w(p):\n" +
+            " for e in os.ilistdir(p):\n" +
+            "  n=e[0]\n" +
+            "  if e[1]==16384:\n" +
+            "   o.append('D'+n);w(p+'/'+n);o.append('')\n" +
+            "  else:o.append('F'+n)\n" +
+            "w('')\n" +
+            "print('/'.join(o))\n" +
+            "del o,w\n";
 
         const sizeCmd =
-            "a = os.statvfs('/')\n" +
-            "print(a[0], a[2], a[3])\n";
+            "a=os.statvfs('/')\n" +
+            "print(a[0],a[2],a[3])\n";
 
 
         //window.setPercent(25, "Fetching filesystem...");
@@ -605,10 +602,16 @@ export class CommandToXRPMgr {
             if (notify) {
                 AppMgr.getInstance().emit(EventType.EVENT_FILESYS, fsData);
             } else {
-                await this.connection?.getToNormal(3);
+                // The read ended at the raw REPL's '>' prompt, so go straight to
+                // normal mode (skips getToRaw's extra Ctrl-C/Ctrl-A round trip)
+                await this.connection?.getToNormalFromRaw(3);
                 this.BUSY = false;
                 return fsData;
             }
+            await this.connection?.getToNormalFromRaw(3);
+            this.BUSY = false;
+            if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug("fcg: out of getOnBoardFSTree");
+            return "";
         }
 
         //window.setPercent(65, "Fetching filesystem...");
@@ -638,76 +641,45 @@ export class CommandToXRPMgr {
         AppMgr.getInstance().emit(EventType.EVENT_FILESYS_STORAGE, JSON.stringify(storageCapacity));
     }
 
-    private DIR_DATA: string[] = [];
-    //private DIR_STRUCT = {};
-    private DIR_INDEX:number = 0;
-
     // Initial tree structure
     treeData: FolderItem[] = [];
 
+    // Build treeData from the getOnBoardFSTree listing (see the format there).
+    // Each item's path is the directory that holds it ("/" at the top), as
+    // before; ids are the item's full path, so they are unique.
     changeToJSON(data: string[]) {
-        this.treeData = [
-            {
-                id: "root",
-                name: "/",
-                isReadOnly: false,
-                path: "/",
-                children: []
+        const root: FolderItem = {
+            id: "root",
+            name: "/",
+            isReadOnly: false,
+            path: "/",
+            children: []
+        };
+        this.treeData = [root];
+
+        const line = data[0].startsWith("OK") ? data[0].slice(2) : data[0];
+        if (line.length == 0) {
+            return; // empty filesystem
+        }
+
+        const stack: FolderItem[] = [root];
+        for (const tok of line.split('/')) {
+            const parent = stack[stack.length - 1];
+            if (tok.length == 0) {
+                if (stack.length > 1) stack.pop(); // end of a directory
+                continue;
             }
-        ];
-        data[0] = data[0].slice(2);
-        this.DIR_DATA = data[0].split(';');
-        this.DIR_INDEX = 0;
-        this.dirRoutine("", "", this.treeData[0].children);
-    }
-
-    dirRoutine(dir: string, curPath: string, tree:FolderItem[] | null) {
-        let dir_struct: FolderItem;
-        while (this.DIR_INDEX < (this.DIR_DATA!.length - 1)) {
-
-            const [path, index, type, name] = this.DIR_DATA![this.DIR_INDEX].split(',');
-            if (dir === path) {
-                this.DIR_INDEX++;
-                
-                let newPath = curPath;
-                if (curPath === "/"){
-                    newPath += path;
-                }
-                else{
-                    newPath +=  "/" + path;
-                }
-
-                if (type == 'F') {
-                    if( newPath + name != "/main.py"){  //TODO:if we want a setting to show /main.py then here is the location
-                        dir_struct={
-                            id: path+index,
-                            name: name,
-                            isReadOnly: false,
-                            path: newPath,
-                            children: null
-                        }
-                        tree?.push(dir_struct);  
-                    }                  
-                }
-                else {
-                    dir_struct={
-                        id: path+index,
-                        name: name,
-                        isReadOnly: false,
-                        path: newPath,
-                        children: []
-                    }
-                    tree?.push(dir_struct);
-                    this.dirRoutine(name, newPath, dir_struct.children);
-                   // dir_struct[dir] = { ...dir_struct[dir], ...this.dirRoutine(name) };
-                }
-
-            }
-            else {
-                break;
+            const name = tok.slice(1);
+            const dirPath = parent === root ? "/" : parent.path + (parent.path === "/" ? "" : "/") + parent.name;
+            const fullPath = (dirPath === "/" ? "" : dirPath) + "/" + name;
+            if (tok[0] == 'D') {
+                const dir: FolderItem = { id: fullPath, name: name, isReadOnly: false, path: dirPath, children: [] };
+                parent.children?.push(dir);
+                stack.push(dir);
+            } else if (fullPath != "/main.py") { //TODO:if we want a setting to show /main.py then here is the location
+                parent.children?.push({ id: fullPath, name: name, isReadOnly: false, path: dirPath, children: null });
             }
         }
-        return; //dir_struct;
     }
 
     async renameFile(oldPath: string, newName: string) {
@@ -1092,6 +1064,12 @@ export class CommandToXRPMgr {
            // "   with open(FILE_PATH, 'r+b') as file:\n" +
            // "      file.write(b'\\x00')\n" +
             "finally:\n" +
+            // Ctrl-C off for the clean-up: STOP sends Ctrl-C more than once (a
+            // program with busy timers can need several), and one landing here
+            // would cut resetbot short with the motors still running. The run's
+            // end turns the interrupt key back on.
+            "   import micropython\n" +
+            "   micropython.kbd_intr(-1)\n" +
             "   import gc\n" +
             "   gc.collect()\n" +
             "   if 'XRPLib.resetbot' in sys.modules:\n" +
@@ -1164,6 +1142,10 @@ export class CommandToXRPMgr {
     /**
      * stopProgram - stop program execution on the XRP because they pushed the STOP button
      */
+    isWaitingForReconnect(): boolean {
+        return this.connection?.isWaitingForReconnect() ?? false;
+    }
+
     stopProgram() {
         if (this.connection) {
             this.connection.prepareForStop();

@@ -75,6 +75,32 @@ abstract class Connection {
 
     setNanoXRP(val: boolean): void { this._isNanoXRP = val; }
 
+    // Version of the XRP's Ctrl-C-over-Bluetooth support (CTRL_C_STOP in
+    // /lib/ble/blerepl.py): 0 = none (older firmware), undefined = not checked
+    // yet. Set from getVersionInfo(); only BluetoothConnection uses it, and it
+    // clears it on each new connect (connectToDevice).
+    protected ctrlCStopVersion: number | undefined = undefined;
+
+    setCtrlCStopVersion(val: number | undefined): void { this.ctrlCStopVersion = val; }
+
+    // Set by a connection that stops the program itself when STOP is pressed
+    // (BluetoothConnection's Ctrl-C stop). goCommand waits for it instead of
+    // sending its own Ctrl-Cs; true = the program ended and its finally ran.
+    protected stopInProgress: Promise<boolean> | null = null;
+
+    protected stopRequested(): boolean { return this.STOP; }
+
+    // Set when a STOP ended in a reboot of the XRP (the Bluetooth ##XRPSTOP##
+    // fallback): the reboot stopped everything, so no reset_hard() afterwards.
+    protected stopEndedInReboot = false;
+
+    /**
+     * isWaitingForReconnect - true while a STOP that reboots the XRP (the
+     * Bluetooth ##XRPSTOP## fallback) is waiting for the reconnect. Only
+     * BluetoothConnection can be in that state.
+     */
+    public isWaitingForReconnect(): boolean { return false; }
+
     /**
      * HandleEsc 
      * @param value 
@@ -478,6 +504,15 @@ abstract class Connection {
         await this.haltUntilRead(omitOffset);
     }
 
+    // Like getToNormal, for when the XRP is known to be sitting at the raw
+    // REPL's '>' prompt (e.g. right after writeUtilityCmdRaw returned its
+    // output): skips getToRaw's Ctrl-C/Ctrl-A round trip.
+    public async getToNormalFromRaw(omitOffset: number = 0) {
+        this.startReaduntil('MicroPython');
+        await this.writeToDevice('\r' + this.CTRL_CMD_NORMALMODE);
+        await this.haltUntilRead(omitOffset);
+    }
+
 
     /**
      * writeToDevice - write data to device
@@ -521,7 +556,9 @@ abstract class Connection {
     }
 
     async goCommand(lines: string) {
-        
+        this.stopInProgress = null;
+        this.stopEndedInReboot = false;
+
         // Get into raw mode
         await this.getToRaw();
 
@@ -571,6 +608,14 @@ abstract class Connection {
             return;
         }
 
+        // If the connection is stopping the program itself, let it finish first:
+        // getToRaw's Ctrl-Cs could otherwise land in the program's finally.
+        let stoppedCleanly = false;
+        if (this.STOP && this.stopInProgress) {
+            stoppedCleanly = await this.stopInProgress;
+        }
+        this.stopInProgress = null;
+
         // Get back into normal mode and omit the 3 lines from the normal message,
         // don't want to repeat (assumes already on a normal prompt)
         this.specialForceOutputFlag = false;
@@ -588,13 +633,22 @@ abstract class Connection {
             this.specialForceOutputFlag = false;
             this.STOP = false
             //We were hammering on ctrl-c up to get the program to stop (because timer routines don't stop).
-            //Meaning finally did not run. We will run the resetbot routine
-            const cmd = "import sys\n" +
-                "if 'XRPLib.resetbot' in sys.modules:\n" +
-                "   del sys.modules['XRPLib.resetbot']\n" +
-                "from XRPLib.resetbot import reset_hard\n" +
-                "reset_hard()\n"
-            await this.writeUtilityCmdRaw(cmd, true, 1);
+            //Meaning finally may not have run. We will run the resetbot routine.
+            //Not needed after a clean Bluetooth Ctrl-C stop (the program's finally
+            //ran resetbot with Ctrl-C turned off), nor after a Bluetooth reboot stop
+            //(the reboot stopped everything). So in practice this is the USB path.
+            //(Over Bluetooth reset_hard() takes 10-20 s, ~8.5 s of it in
+            //reset_gamepad()/reset_dashboard().) Motors first, so the robot stops
+            //driving before the rest.
+            if (!stoppedCleanly && !this.stopEndedInReboot) {
+                const cmd = "import sys\n" +
+                    "if 'XRPLib.resetbot' in sys.modules:\n" +
+                    "   del sys.modules['XRPLib.resetbot']\n" +
+                    "from XRPLib.resetbot import reset_hard, reset_motors\n" +
+                    "reset_motors()\n" +
+                    "reset_hard()\n"
+                await this.writeUtilityCmdRaw(cmd, true, 1);
+            }
         }
 
         //TODO: this.stopJoyPackets?.(); //just incase they were running.
