@@ -1075,6 +1075,12 @@ function NavBar({ layoutref }: NavBarProps) {
         if (!xrpId) {
             return;
         }
+        // While the cable is still in: put the Bluetooth REPL back and drop
+        // DTR, so the robot doesn't get stuck on its USB serial once unplugged.
+        const onUsb = isUsbConnected();
+        if (onUsb) {
+            void CommandToXRPMgr.getInstance().prepareBluetoothSwitch();
+        }
         // This is the only place the default XRP is set, and it also has to
         // survive the USB session ending when the cable comes out.
         saveRememberedXrp({ xrpId, lastConnectionType: ConnectionType.BLUETOOTH });
@@ -1090,7 +1096,12 @@ function NavBar({ layoutref }: NavBarProps) {
                 powerswitchImage={powerswitchImage}
                 needsPicker={!AppMgr.getInstance().hasPermittedBleDevice(xrpId)}
                 isUsbConnected={isUsbConnected}
-                cancelCallback={toggleDialog}
+                cancelCallback={() => {
+                    toggleDialog();
+                    if (onUsb && isUsbConnected()) {
+                        void CommandToXRPMgr.getInstance().cancelBluetoothSwitch();
+                    }
+                }}
                 okayCallback={() => {
                     toggleDialog();
                     AppMgr.getInstance().emit(

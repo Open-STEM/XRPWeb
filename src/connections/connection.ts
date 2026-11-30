@@ -504,6 +504,14 @@ abstract class Connection {
         await this.haltUntilRead(omitOffset);
     }
 
+    /**
+     * setDataTerminalReady - raise or drop the serial DTR line (USB only;
+     * nothing to do on other connections).
+     */
+    public async setDataTerminalReady(on: boolean): Promise<void> {
+        void on;
+    }
+
     // Like getToNormal, for when the XRP is known to be sitting at the raw
     // REPL's '>' prompt (e.g. right after writeUtilityCmdRaw returned its
     // output): skips getToRaw's Ctrl-C/Ctrl-A round trip.

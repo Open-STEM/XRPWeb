@@ -105,6 +105,59 @@ export class CommandToXRPMgr {
         this.BUSY = false;
     }
 
+    /**
+     * restoreBleTerminal - undo resetTerminal: put the Bluetooth REPL back on
+     * dupterm. Run over the cable when Switch to Bluetooth starts, before the
+     * cable comes out: once the Bluetooth REPL is detached nothing sent over
+     * Bluetooth reaches the REPL, so this can't be done from that side.
+     * The newer BLE code keeps its stream in ble.blerepl.stream; the older
+     * code doesn't, so a new stream is made on its uart.
+     */
+    async restoreBleTerminal() {
+        if (this.BUSY == true) {
+            return;
+        }
+        this.BUSY = true;
+
+        const cmd = "import os, sys\n" +
+            "m = sys.modules.get('ble.blerepl')\n" +
+            "if m:\n" +
+            "    s = getattr(m, 'stream', None)\n" +
+            "    if s is None and getattr(m, 'uart', None) is not None:\n" +
+            "        s = m.BLEUARTStream(m.uart)\n" +
+            "    if s is not None:\n" +
+            "        os.dupterm(s, 0)\n";
+
+        await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+
+        await this.connection?.getToNormal(3);
+        this.BUSY = false;
+    }
+
+    /**
+     * prepareBluetoothSwitch - get the robot ready to leave the cable, while
+     * the cable is still in (Switch to Bluetooth).
+     *
+     * 1. Put the Bluetooth REPL back (restoreBleTerminal).
+     * 2. Drop DTR on the USB port. MicroPython counts its USB serial as
+     *    connected while DTR is up, and nothing clears that when the cable is
+     *    pulled: the robot keeps running on battery and every print then waits
+     *    out the 500 ms USB timeout once the buffer is full (measured: ~0.5 s
+     *    per write, ~100 s to connect over Bluetooth). With DTR dropped first
+     *    it marks the serial disconnected and clears its buffer, so unplugging
+     *    leaves nothing stuck (tested on an RP2040 and an RP2350). The port
+     *    stays open, so the dialog still sees the cable until it is pulled.
+     */
+    async prepareBluetoothSwitch() {
+        await this.restoreBleTerminal();
+        await this.connection?.setDataTerminalReady(false);
+    }
+
+    /** cancelBluetoothSwitch - Switch to Bluetooth was cancelled: carry on over the cable. */
+    async cancelBluetoothSwitch() {
+        await this.connection?.setDataTerminalReady(true);
+    }
+
     async clearIsRunning() {
         if (this.BUSY == true) {
             return;
