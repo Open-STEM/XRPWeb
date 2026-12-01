@@ -83,6 +83,14 @@ abstract class Connection {
 
     setCtrlCStopVersion(val: number | undefined): void { this.ctrlCStopVersion = val; }
 
+    // Fast file read over a side channel (BluetoothConnection overrides
+    // these). null = not done; the caller falls back to reading over the REPL.
+    public canReadFileFast(): boolean { return false; }
+    public async readFileFast(filePath: string): Promise<Uint8Array | null> {
+        void filePath;
+        return null;
+    }
+
     // Set by a connection that stops the program itself when STOP is pressed
     // (BluetoothConnection's Ctrl-C stop). goCommand waits for it instead of
     // sending its own Ctrl-Cs; true = the program ended and its finally ran.

@@ -1080,6 +1080,23 @@ export class CommandToXRPMgr {
         }
         this.BUSY = true;
 
+        // Bluetooth with the newer BLE code: read over the data channel,
+        // 3-6x faster than over the REPL (see BluetoothConnection.readFileFast).
+        if (this.connection?.canReadFileFast()) {
+            let data: Uint8Array | null = null;
+            try {
+                data = await this.connection.readFileFast(filePath);
+            } catch (err) {
+                this.cmdLogger.warn('fast file read error: ' + err);
+            }
+            if (data) {
+                await this.connection.getToNormalFromRaw(3);
+                this.BUSY = false;
+                return Array.from(data);
+            }
+            this.cmdLogger.warn('fast file read failed, reading over the REPL: ' + filePath);
+        }
+
         let delayTime = 0;
         //if the connection is of type bluetooth and the processor is 2040, we need to add a delay to the read operation to not overload the CPU and buffers.
         if (this.PROCESSOR === 2040 && AppMgr.getInstance().getConnectionType() === ConnectionType.BLUETOOTH) {
