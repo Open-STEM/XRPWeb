@@ -396,13 +396,16 @@ abstract class Connection {
     // Providing an offset will skip subsequent lines after the
     // found line set by startReaduntil.
     // Loops forever if never finds line set by startReaduntil()
-    async haltUntilRead(omitOffset: number = 0, waitTime: number = -1): Promise<string[]> {
+    // maxTotalMs > 0 also gives up after that much time in total, even while
+    // data keeps arriving (waitTime only counts idle ticks).
+    async haltUntilRead(omitOffset: number = 0, waitTime: number = -1, maxTotalMs: number = -1): Promise<string[]> {
         let waitOmitOffset = 0;
         let numTimes = waitTime;
         let lastCollectedLength = this.collectedData.length;
+        const deadline = maxTotalMs > 0 ? Date.now() + maxTotalMs : Infinity;
 
         // Re-evaluate collected data for readUntil line every 85ms
-        while (this.connectionStates === ConnectionState.Connected && numTimes != 0) {
+        while (this.connectionStates === ConnectionState.Connected && numTimes != 0 && Date.now() < deadline) {
             const tempLines = this.collectedData.split('\r\n');
 
             for (let i = 0; i < tempLines.length; i++) {
@@ -683,7 +686,10 @@ abstract class Connection {
     async checkPrompt(): Promise<boolean> {
         this.startReaduntil(">>>");
         await this.writeToDevice("\r"); //do a linefeed and see if the REPL responds
-        const result = await this.haltUntilRead(1, 10); //this should be fast
+        // At most 1.5 s in total: a program that prints nonstop never leaves the
+        // 0.85 s of quiet the idle count needs, and the connect would hang
+        // instead of going on to stop the program with Ctrl-C.
+        const result = await this.haltUntilRead(1, 10, 1500);
         if(result.length == 0){
             return false;
         }
