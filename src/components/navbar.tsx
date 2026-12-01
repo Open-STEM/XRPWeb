@@ -186,6 +186,9 @@ function NavBar({ layoutref }: NavBarProps) {
     // True only when SHOW_SPINNER actually opened BusyDialog in this dialog slot.
     // Prevents HIDE_SPINNER from closing an unrelated dialog (firmware wizard).
     const connectingSpinnerShownRef = useRef(false);
+    // True while the "Reading file..." BusyDialog (Bluetooth file reads) owns the
+    // dialog slot. The connecting spinner may take it over (link dropped mid-read).
+    const readingSpinnerShownRef = useRef(false);
     const browserCheckRef = useRef(false);
 
     // Check for Web Serial API support once on component mount.
@@ -276,11 +279,26 @@ function NavBar({ layoutref }: NavBarProps) {
                     // get the content from Google Drive
                     await loadGoogleEditor(mewFileData, fileType, filename);
                 } else if (isConnected) {
-                    await CommandToXRPMgr.getInstance()
-                        .getFileContents(filePathData.xrpPath)
-                        .then((content) => {
-                            loadXRPEditor(content, fileType, filename, filePathData.xrpPath);
-                        });
+                    // Over Bluetooth a read takes a second or more: show a spinner,
+                    // unless another dialog (e.g. the firmware wizard) is open.
+                    const showSpinner =
+                        AppMgr.getInstance().getConnectionType() === ConnectionType.BLUETOOTH &&
+                        !dialogRef.current?.open;
+                    if (showSpinner) {
+                        readingSpinnerShownRef.current = true;
+                        openDialog(<BusyDialog title={t('readingFile')} />);
+                    }
+                    try {
+                        const content = await CommandToXRPMgr.getInstance().getFileContents(
+                            filePathData.xrpPath,
+                        );
+                        loadXRPEditor(content, fileType, filename, filePathData.xrpPath);
+                    } finally {
+                        if (readingSpinnerShownRef.current) {
+                            readingSpinnerShownRef.current = false;
+                            closeDialog();
+                        }
+                    }
                 }
             });
 
@@ -376,9 +394,14 @@ function NavBar({ layoutref }: NavBarProps) {
                 // the wizard mid-update after a UF2 reboot reconnect.
                 // If we already own the slot (e.g. BLE spinner), allow USB to
                 // retitle it — cable autoconnect during BLE must not no-op.
-                if (dialogRef.current?.open && !connectingSpinnerShownRef.current) {
+                if (
+                    dialogRef.current?.open &&
+                    !connectingSpinnerShownRef.current &&
+                    !readingSpinnerShownRef.current
+                ) {
                     return;
                 }
+                readingSpinnerShownRef.current = false; // the read's spinner is replaced
                 connectingSpinnerShownRef.current = true;
                 openDialog(<BusyDialog title={t(title)} />);
             });
