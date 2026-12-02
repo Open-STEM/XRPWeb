@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import MarkdownIt from 'markdown-it';
+import bluetoothLogo from '@assets/images/Bluetooth_FM_Black.png';
 
 type changelogProps = {
     /**
@@ -35,8 +36,13 @@ function ChangeLogDlg({ closeDialog, changelogUrl = 'CHANGELOG.md' }: changelogP
                 return;
             }
             const text = await response.text();
+            // Resolve bundled asset paths used in CHANGELOG.md
+            const withAssets = text.replace(
+                /Bluetooth_FM_Black\.png/g,
+                bluetoothLogo,
+            );
             // Convert the text to HTML using markdown-it
-            const html = md.render(text);
+            const html = md.render(withAssets);
             setMarkdown(html);
         };
         fetchMarkdown();
@@ -44,11 +50,25 @@ function ChangeLogDlg({ closeDialog, changelogUrl = 'CHANGELOG.md' }: changelogP
 
     return (
         <>
+            <style>{`
+                .changelog-body h1 {
+                    white-space: nowrap;
+                    font-size: 1.75rem;
+                    line-height: 1.3;
+                }
+                .changelog-body h1 img {
+                    display: inline-block !important;
+                    height: 1em !important;
+                    width: auto !important;
+                    margin: 0 !important;
+                    vertical-align: -0.15em;
+                }
+            `}</style>
             <div
                 id="default-modal"
                 className="h-[calc(100%-1rem)] max-h-full w-full items-center justify-center overflow-hidden md:inset-0"
             >
-                <div className="relative max-h-full w-full max-w-2xl">
+                <div className="relative max-h-full w-full max-w-3xl">
                     <div className="bg-white relative rounded-lg shadow-sm dark:bg-gray-700">
                         {/* Modal header */}
                         <div className="flex items-center justify-between rounded-t border-b border-gray-200 md:p-4 dark:border-gray-600">
@@ -79,7 +99,7 @@ function ChangeLogDlg({ closeDialog, changelogUrl = 'CHANGELOG.md' }: changelogP
                         </div>
                         {/* Modal body */}
                         <div className="max-h-[85vh] overflow-y-auto overflow-x-hidden p-4">
-                            <div className="prose prose-lg max-[767px]:prose dark:prose-invert prose-headings:font-semibold prose-h1:text-curious-blue-600 prose-h2:text-curious-blue-700 prose-h3:text-curious-blue-800 prose-p:leading-relaxed prose-p:text-mountain-mist-800 prose-a:text-curious-blue-600 hover:prose-a:text-curious-blue-700 prose-strong:text-mountain-mist-900 prose-code:bg-curious-blue-50 prose-code:text-curious-blue-700 prose-ol:my-4 prose-ul:my-4 prose-li:text-mountain-mist-800 dark:prose-li:text-mountain-mist-300">
+                            <div className="changelog-body prose prose-lg max-[767px]:prose dark:prose-invert prose-headings:font-semibold prose-h1:text-curious-blue-600 prose-h2:text-curious-blue-700 prose-h3:text-curious-blue-800 prose-p:leading-relaxed prose-p:text-mountain-mist-800 prose-a:text-curious-blue-600 hover:prose-a:text-curious-blue-700 prose-strong:text-mountain-mist-900 prose-code:bg-curious-blue-50 prose-code:text-curious-blue-700 prose-ol:my-4 prose-ul:my-4 prose-li:text-mountain-mist-800 dark:prose-li:text-mountain-mist-300">
                                 <div dangerouslySetInnerHTML={{ __html: markdown }} />
                             </div>
                         </div>

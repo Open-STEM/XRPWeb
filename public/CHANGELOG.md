@@ -1,3 +1,11 @@
+# Version 2.1.2 ![Bluetooth](Bluetooth_FM_Black.png) BIG BLUETOOTH UPDATE ![Bluetooth](Bluetooth_FM_Black.png)
+
+### * Connect via USB cable and *update* to get new bluetooth changes *
+
+- Faster connections
+- Fixed STOP works all the time without reconnects
+- Faster file reads
+
 # Welcome to XRPCode 2.0
 
  We have worked hard to bring you this new architecture and lots of new features. If for some reason you need the older v1 version, for a limited time you can find it at [https://xrpcode.wpi.edu/v1/](https://xrpcode.wpi.edu/v1/) 
@@ -8,11 +16,17 @@
 - Fix for Blockly media files
 - Fix for servo 3 & 4 via blocks
 
+
+
 # Version 2.1.0
+
+
 
 #### User Guide for XRPCode V2
 
 - [User Guide](https://xrpusersguide.readthedocs.io/en/latest/course/XRPCodeV2.html)
+
+
 
 #### XRPCode V2 What’s New
 
