@@ -48,10 +48,12 @@ export class BluetoothConnection extends Connection {
     // the data characteristic, and we ack them there. See readFileFast.
     private static readonly XPP_FILE_DATA = 0x7e; // XRP -> browser: [run seq_lo seq_hi data...]
     private static readonly XPP_FILE_ACK = 0x7f;  // browser -> XRP: [count_lo count_hi]
+    private static readonly XPP_FILE_SIZE = 0x7b; // XRP -> browser, before the data: [run size (4 bytes, low first)]
     private static readonly FILE_WINDOW = 32;     // packets the XRP may send ahead of our ack
     private static readonly FILE_CHUNK = 235;     // data bytes per packet: 244 B notification = 1 LL packet
-    // Reads the file and sends it (see readFileFast). Defined once per raw
-    // REPL session; __xf(path, run) then does a read. Sends the file as
+    // Sends the file's size (for the progress dialog), then the file (see
+    // readFileFast). Defined once per raw
+    // REPL session; __xf(path, run) then does a read. The file goes out as
     // AA 55 7E len [run seq_lo seq_hi data] 55 AA, at most FILE_WINDOW packets
     // ahead of the ack (AA 55 7F 02 cnt_lo cnt_hi 55 AA). If the ack doesn't
     // move for 2 s it sends just the first unacked packet again (a lost
@@ -75,6 +77,8 @@ export class BluetoothConnection extends Connection {
         '    k=f.readinto(v[7:' + (BluetoothConnection.FILE_CHUNK + 7) + '])\n' +
         "    if k:b[3]=k+3;b[5]=i&255;b[6]=i>>8;b[7+k:9+k]=b'U\\xaa';u.write_data(v[:k+9])\n" +
         '    return k\n' +
+        '   z=f.seek(0,2);f.seek(0)\n' +
+        '   u.write_data(bytes([170,85,' + BluetoothConnection.XPP_FILE_SIZE + ',5,r,z&255,z>>8&255,z>>16&255,z>>24&255,85,170]))\n' +
         '   t=time.ticks_ms()\n' +
         '   while 1:\n' +
         '    if A[0]>a:a=A[0];t=time.ticks_ms();R=0\n' +
@@ -89,6 +93,48 @@ export class BluetoothConnection extends Connection {
         '    time.sleep_ms(1)\n' +
         ' finally:u._data_callback=g\n' +
         " print('FASTREAD',s,R)\n";
+
+    // Fast file write (writeFileFast): the browser sends the file as XPP packets
+    // on the data characteristic, the XRP answers with status packets there.
+    private static readonly XPP_WRITE_DATA = 0x7d;   // browser -> XRP: [run seq_lo seq_hi data...]
+    private static readonly XPP_WRITE_STATUS = 0x7c; // XRP -> browser: [run cnt_lo cnt_hi mtu_lo mtu_hi]
+    private static readonly WRITE_WINDOW = 16; // packets we may send ahead of the XRP's count (~4 KB of its RAM)
+    private static readonly WRITE_CHUNK = 238; // data bytes per packet: two packets (494 B) = 2 LL packets
+    // __xw(path, run, size): receive size bytes and write them to path. The
+    // data characteristic only holds 20 bytes per write until it gets a bigger
+    // buffer. Incoming writes are only queued in the BLE callback; the flash
+    // writes happen in the main loop. A status packet goes out at the start
+    // ("ready"), after each write handled, and every second without data (a
+    // lost one is repeated); gives up after 5 s without data. Prints
+    // FASTWRITE <bytes> <crc32> once the file is closed.
+    private static readonly WRITE_HELPER =
+        'def __xw(p,r,z):\n' +
+        ' import time,binascii,ble.blerepl as m\n' +
+        ' u=m.uart;u._ble.gatts_set_buffer(u._data_rx_handle,512)\n' +
+        ' g=u._data_callback;Q=[];u.set_data_callback(Q.append);n=0;y=0;C=0;R=0\n' +
+        " b=bytearray(b'\\xaaU|\\x05\\0\\0\\0\\0\\0U\\xaa');b[4]=r;b[7]=u.mtu&255;b[8]=u.mtu>>8\n" +
+        ' try:\n' +
+        "  with open(p,'wb') as f:\n" +
+        '   u.write_data(b);t=time.ticks_ms()\n' +
+        '   while y<z:\n' +
+        '    if Q:\n' +
+        '     d=memoryview(Q.pop(0));i=0\n' +
+        '     while i+9<=len(d):\n' +
+        '      e=i+4+d[i+3]\n' +
+        '      if d[i+2]==' + BluetoothConnection.XPP_WRITE_DATA + ' and d[i+4]==r and d[i+5]|d[i+6]<<8==n and e+2<=len(d):\n' +
+        '       f.write(d[i+7:e]);C=binascii.crc32(d[i+7:e],C);y+=e-i-7;n+=1;R=0\n' +
+        '      i=e+2\n' +
+        '    elif time.ticks_diff(time.ticks_ms(),t)>1000:\n' +
+        "     R+=1\n     if R>5:raise OSError('no data')\n" +
+        '    else:\n' +
+        '     time.sleep_ms(1);continue\n' +
+        '    b[5]=n&255;b[6]=n>>8;u.write_data(b);t=time.ticks_ms()\n' +
+        ' finally:u._data_callback=g\n' +
+        " print('FASTWRITE',y,C&0xffffffff)\n";
+    private writeHelperLoaded = false; // __xw is defined on the XRP (as far as we know)
+    private writeStatusSink: ((packet: Uint8Array) => void) | null = null;
+    private writeRun = 0;
+
     private fileHelperLoaded = false; // __xf is defined on the XRP (as far as we know)
     private fileSink: ((packet: Uint8Array) => void) | null = null;
     private fileRun = 0;
@@ -538,6 +584,7 @@ export class BluetoothConnection extends Connection {
         // keeps the value: it's the same XRP.
         this.ctrlCStopVersion = undefined;
         this.fileHelperLoaded = false;
+        this.writeHelperLoaded = false;
         this.detachGattDisconnectHandler(this.bleDevice);
         this.bleDevice = device;
         this.rememberPermittedDevice(undefined, device);
@@ -801,12 +848,18 @@ export class BluetoothConnection extends Connection {
     }
 
     /**
-     * processXPPPacket - file-read packets go to readFileFast, the rest to the
-     * dashboard/joystick handlers.
+     * processXPPPacket - file packets go to readFileFast / writeFileFast, the
+     * rest to the dashboard/joystick handlers.
      */
     protected processXPPPacket(packet: Uint8Array, tableMgr?: TableMgr): void {
-        if (packet[2] === BluetoothConnection.XPP_FILE_DATA) {
+        if (packet[2] === BluetoothConnection.XPP_FILE_DATA || packet[2] === BluetoothConnection.XPP_FILE_SIZE) {
+            this.sideActivity++;
             this.fileSink?.(packet);
+            return;
+        }
+        if (packet[2] === BluetoothConnection.XPP_WRITE_STATUS) {
+            this.sideActivity++;
+            this.writeStatusSink?.(packet);
             return;
         }
         super.processXPPPacket(packet, tableMgr);
@@ -841,7 +894,10 @@ export class BluetoothConnection extends Connection {
      * Leaves the XRP at the raw REPL prompt. Returns null if it didn't work
      * (the caller reads over the REPL instead).
      */
-    public async readFileFast(filePath: string): Promise<Uint8Array | null> {
+    public async readFileFast(
+        filePath: string,
+        onProgress?: (fraction: number) => void,
+    ): Promise<Uint8Array | null> {
         if (!this.canReadFileFast()) return null;
         const C = BluetoothConnection;
         const run = (this.fileRun = (this.fileRun % 255) + 1);
@@ -849,6 +905,7 @@ export class BluetoothConnection extends Connection {
         const pending = new Map<number, Uint8Array>();
         const chunks: Uint8Array[] = [];
         let inOrder = 0; // packets received in order
+        let fileSize = 0; // 0 = not known (yet)
         let acked = 0; // count in the last ack sent
         let ackBusy = false;
         let lastProgress = Date.now();
@@ -870,6 +927,10 @@ export class BluetoothConnection extends Connection {
 
         this.fileSink = (p: Uint8Array) => {
             if (p[3] < 3 || p[4] !== run) return; // a packet from an earlier read
+            if (p[2] === C.XPP_FILE_SIZE) {
+                fileSize = p[5] + p[6] * 0x100 + p[7] * 0x10000 + p[8] * 0x1000000;
+                return;
+            }
             const seq = p[5] | (p[6] << 8);
             if (seq < inOrder) {
                 reAck = true;
@@ -884,6 +945,7 @@ export class BluetoothConnection extends Connection {
             }
             lastProgress = Date.now();
             sendAck();
+            if (fileSize > 0) onProgress?.(Math.min(1, (inOrder * C.FILE_CHUNK) / fileSize));
         };
 
         // The first read defines __xf in the raw REPL's globals; later reads
@@ -929,6 +991,135 @@ export class BluetoothConnection extends Connection {
             while (ackBusy && Date.now() - t < 1000) {
                 await new Promise((resolve) => setTimeout(resolve, 5));
             }
+        }
+    }
+
+    /**
+     * canWriteFileFast - same requirements as canReadFileFast: writeFileFast's
+     * script uses the newer BLE code's mtu, and Ctrl-C to stop it.
+     */
+    public canWriteFileFast(): boolean {
+        return this.canReadFileFast();
+    }
+
+    private static crc32(data: Uint8Array): number {
+        let c = 0xffffffff;
+        for (let i = 0; i < data.length; i++) {
+            c ^= data[i];
+            for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+        }
+        return (c ^ 0xffffffff) >>> 0;
+    }
+
+    /**
+     * writeFileFast - write a file to the XRP over the data characteristic.
+     *
+     * Every write waits for its response (2 connection events), so the speed
+     * depends on the bytes per write: two packets of
+     *   AA 55 7D len [run seq_lo seq_hi data(<=238)] 55 AA
+     * go in one write when the MTU allows it, instead of the REPL's 250 B.
+     * The XRP answers with the number of packets it has written to the file
+     * (AA 55 7C 05 run cnt_lo cnt_hi mtu_lo mtu_hi 55 AA) and we stay at most
+     * WRITE_WINDOW packets ahead of that. At the end the XRP's size and CRC-32
+     * must match.
+     *
+     * Leaves the XRP at the raw REPL prompt. Returns false if it didn't work
+     * (the caller writes the file over the REPL instead).
+     */
+    public async writeFileFast(
+        filePath: string,
+        bytes: Uint8Array,
+        onProgress?: (fraction: number) => void,
+    ): Promise<boolean> {
+        const C = BluetoothConnection;
+        if (!this.canWriteFileFast()) return false;
+        const run = (this.writeRun = (this.writeRun % 255) + 1);
+
+        let mtu = 0; // 0 = no status from the XRP yet
+        let written = 0; // packets the XRP has written to the file
+        let wake: (() => void) | null = null;
+        this.writeStatusSink = (p: Uint8Array) => {
+            if (p[3] < 5 || p[4] !== run) return; // from an earlier write
+            mtu = p[7] | (p[8] << 8);
+            written = Math.max(written, p[5] | (p[6] << 8));
+            wake?.();
+        };
+        // Resolves at the next status, or after ms
+        const statusOr = (ms: number) =>
+            new Promise<void>((resolve) => {
+                const id = setTimeout(resolve, ms);
+                wake = () => {
+                    clearTimeout(id);
+                    resolve();
+                };
+            });
+
+        const call = '__xw(' + JSON.stringify(filePath) + ',' + run + ',' + bytes.length + ')\n';
+
+        // Runs the script on the XRP and sends the file while it runs.
+        const attempt = async (script: string): Promise<string> => {
+            let ended = false;
+            const output = this.writeUtilityCmdRaw(script, true, 1).then((lines) => {
+                ended = true;
+                wake?.();
+                return (lines ?? []).join('\n');
+            });
+            while (mtu === 0 && !ended) await statusOr(1000);
+
+            const chunk = Math.min(C.WRITE_CHUNK, mtu - 3 - 9);
+            const count = chunk > 0 ? Math.ceil(bytes.length / chunk) : 0;
+            // a characteristic value is at most 512 B, whatever the MTU
+            const perWrite = Math.max(1, Math.floor(Math.min(mtu - 3, 512) / (chunk + 9)));
+            let ok = mtu >= 100 && count <= 0xffff; // else not worth it / can't number the packets
+            let next = 0;
+            let failures = 0; // in a row, without progress
+            let best = 0;
+            while (ok && !ended && written < count) {
+                if (written > best) {
+                    best = written;
+                    failures = 0;
+                    onProgress?.(best / count);
+                }
+                if (next < count && next - written < C.WRITE_WINDOW) {
+                    const n = Math.min(perWrite, count - next);
+                    const buf: number[] = [];
+                    for (let s = next; s < next + n; s++) {
+                        const d = bytes.subarray(s * chunk, (s + 1) * chunk);
+                        buf.push(0xaa, 0x55, C.XPP_WRITE_DATA, d.length + 3, run, s & 0xff, s >> 8, ...d, 0x55, 0xaa);
+                    }
+                    if (await this.queueDataWrite(new Uint8Array(buf))) {
+                        next += n;
+                        continue;
+                    }
+                } else {
+                    const before = written;
+                    await statusOr(2000);
+                    if (written > before || ended) continue;
+                }
+                // A failed write, or no progress: go back to what the XRP has.
+                // (Safe to repeat: it skips packets it already wrote.)
+                next = written;
+                ok = ++failures <= 3 && this.connectionStates === ConnectionState.Connected;
+            }
+            if (!ok && !ended) await this.writeToDevice('\x03'); // Ctrl-C: stop __xw
+            return await output;
+        };
+
+        try {
+            let out = await attempt(this.writeHelperLoaded ? call : C.WRITE_HELPER + call);
+            if (this.writeHelperLoaded && out.includes('NameError')) {
+                out = await attempt(C.WRITE_HELPER + call); // gone after a soft reset
+            }
+            const m = /FASTWRITE (\d+) (\d+)/.exec(out);
+            this.writeHelperLoaded = m !== null;
+            if (!m || Number(m[1]) !== bytes.length || Number(m[2]) !== C.crc32(bytes)) {
+                this.connLogger.debug('writeFileFast failed: ' + out);
+                return false;
+            }
+            onProgress?.(1);
+            return true;
+        } finally {
+            this.writeStatusSink = null;
         }
     }
 

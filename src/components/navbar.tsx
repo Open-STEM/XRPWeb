@@ -186,7 +186,7 @@ function NavBar({ layoutref }: NavBarProps) {
     // True only when SHOW_SPINNER actually opened BusyDialog in this dialog slot.
     // Prevents HIDE_SPINNER from closing an unrelated dialog (firmware wizard).
     const connectingSpinnerShownRef = useRef(false);
-    // True while the "Reading file..." BusyDialog (Bluetooth file reads) owns the
+    // True while the "Reading file..." ProgressDlg (Bluetooth file reads) owns the
     // dialog slot. The connecting spinner may take it over (link dropped mid-read).
     const readingSpinnerShownRef = useRef(false);
     const browserCheckRef = useRef(false);
@@ -279,18 +279,20 @@ function NavBar({ layoutref }: NavBarProps) {
                     // get the content from Google Drive
                     await loadGoogleEditor(mewFileData, fileType, filename);
                 } else if (isConnected) {
-                    // Over Bluetooth a read takes a second or more: show a spinner,
+                    // Over Bluetooth a read takes a second or more: show the progress,
                     // unless another dialog (e.g. the firmware wizard) is open.
-                    const showSpinner =
+                    const showProgress =
                         AppMgr.getInstance().getConnectionType() === ConnectionType.BLUETOOTH &&
                         !dialogRef.current?.open;
-                    if (showSpinner) {
+                    if (showProgress) {
                         readingSpinnerShownRef.current = true;
-                        openDialog(<BusyDialog title={t('readingFile')} />);
+                        // (key: start at 0%, not where the last save's dialog ended)
+                        openDialog(<ProgressDlg key={'read' + tabId} title="readingFile" />);
                     }
                     try {
                         const content = await CommandToXRPMgr.getInstance().getFileContents(
                             filePathData.xrpPath,
+                            showProgress,
                         );
                         loadXRPEditor(content, fileType, filename, filePathData.xrpPath);
                     } finally {
