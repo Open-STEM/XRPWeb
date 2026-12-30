@@ -86,7 +86,24 @@ abstract class Connection {
     // Fast file read over a side channel (BluetoothConnection overrides
     // these). null = not done; the caller falls back to reading over the REPL.
     public canReadFileFast(): boolean { return false; }
-    public async readFileFast(filePath: string): Promise<Uint8Array | null> {
+    // Same for writing a file (see BluetoothConnection.writeFileFast)
+    public canWriteFileFast(): boolean { return false; }
+    public async writeFileFast(
+        filePath: string,
+        bytes: Uint8Array,
+        onProgress?: (fraction: number) => void,
+    ): Promise<boolean> {
+        void filePath; void bytes; void onProgress;
+        return false;
+    }
+    // Counts data that arrives outside collectedData (file packets on the data
+    // channel), so haltUntilRead doesn't call a long file transfer idle.
+    protected sideActivity = 0;
+    public async readFileFast(
+        filePath: string,
+        onProgress?: (fraction: number) => void,
+    ): Promise<Uint8Array | null> {
+        void onProgress;
         void filePath;
         return null;
     }
@@ -395,6 +412,9 @@ abstract class Connection {
         console.log(data);
     }
 
+    // What the current startReaduntil has collected so far (for progress)
+    public getCollectedData(): string { return this.collectedData; }
+
     startReaduntil(str: string) {
         this.readUntilStr = str;
         this.collectedData = '';
@@ -409,7 +429,7 @@ abstract class Connection {
     async haltUntilRead(omitOffset: number = 0, waitTime: number = -1, maxTotalMs: number = -1): Promise<string[]> {
         let waitOmitOffset = 0;
         let numTimes = waitTime;
-        let lastCollectedLength = this.collectedData.length;
+        let lastCollectedLength = this.collectedData.length + this.sideActivity;
         const deadline = maxTotalMs > 0 ? Date.now() + maxTotalMs : Infinity;
 
         // Re-evaluate collected data for readUntil line every 85ms
@@ -455,7 +475,7 @@ abstract class Connection {
             // sending data, keep waiting (BLE filesystem dumps can take longer
             // than the original wall-clock timeout).
             if (waitTime != -1 && waitTime != -2) {
-                const collectedLength = this.collectedData.length;
+                const collectedLength = this.collectedData.length + this.sideActivity;
                 if (collectedLength === lastCollectedLength) {
                     numTimes--;
                 }

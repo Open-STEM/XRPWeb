@@ -630,8 +630,7 @@ export class CommandToXRPMgr {
     // os.ilistdir gives each entry's type, so there is no os.stat per entry
     // (on an RP2040 the stats were ~90% of the time), and the output is
     // ~35% smaller than the old "parent,index,type,name;" format.
-    // Keep it a single print: the older BLE REPL can drop a 200-byte chunk
-    // when output comes in many small writes.
+    // Send it with oneWriteCmd, which protects it from the older BLE REPL.
     private static readonly FS_TREE_CMD =
         "import os,gc\n" +
         "gc.collect()\n" +  //this is needed for the ble it seems like we run out of memory otherwise
@@ -648,6 +647,57 @@ export class CommandToXRPMgr {
         // then the space used: block size, total blocks, free blocks
         "a=os.statvfs('/')\n" +
         "print(a[0],a[2],a[3])\n";
+
+    // oneWriteCmd: how long after the raw REPL's "OK" the output may start on
+    // the older BLE code (the OK goes out after a 50 ms timer and then needs
+    // its confirmation, 2 connection events = up to 120 ms on Windows).
+    private static readonly OLD_BLE_DELAY_MS = 250;
+
+    /**
+     * oneWriteCmd - wrap a script so that everything it prints goes out in a
+     * single write, followed by the line "LEN <number of characters>"
+     * (checked by takeVerifiedLines) and the optional end marker.
+     *
+     * The older BLE REPL (no CTRL_C_STOP) loses a 200-byte chunk when a write
+     * comes while its buffer is empty but an indication is still unconfirmed.
+     * The raw REPL's "OK" is such an indication, so there the output also
+     * waits until delayMs after the script started. Newer BLE code has real
+     * flow control and doesn't wait.
+     */
+    private static oneWriteCmd(body: string, delayMs: number, endMarker: string = ''): string {
+        return "import sys,time\n" +
+            "_t=time.ticks_ms()\n" +
+            "_o=[]\n" +
+            "def print(*a):_o.append(' '.join([str(x) for x in a]))\n" +
+            "try:\n" +
+            body.split('\n').map((l) => (l.length > 0 ? ' ' + l : l)).join('\n') +
+            // in a finally, so an error part way still ends the read at once
+            "finally:\n" +
+            " del print\n" +  // back to the builtin: raw REPL globals persist
+            " _s='\\n'.join(_o)\n" +
+            " _w=" + delayMs + "-time.ticks_diff(time.ticks_ms(),_t)\n" +
+            " if _w>0 and not getattr(sys.modules.get('ble.blerepl'),'CTRL_C_STOP',0):time.sleep_ms(_w)\n" +
+            " print(_s+'\\nLEN '+str(len(_s))+'\\n" + endMarker + "')\n" +
+            " del _o,_s\n";
+    }
+
+    /**
+     * takeVerifiedLines - check oneWriteCmd output against its LEN line.
+     * @returns the lines before LEN (the first still starting with "OK"), and
+     *   whether they arrived complete
+     */
+    private takeVerifiedLines(lines: string[] | undefined): { lines: string[]; ok: boolean } {
+        if (!lines || lines.length === 0 || !lines[0].startsWith('OK')) {
+            return { lines: [], ok: false };
+        }
+        let n = lines.length - 1;
+        while (n >= 0 && !/^LEN \d+$/.test(lines[n])) n--;
+        if (n < 1) return { lines: lines, ok: false };
+        const out = lines.slice(0, n);
+        // code points, like Python's len()
+        const length = Array.from(out.join('\n').slice(2)).length;
+        return { lines: out, ok: length === Number(lines[n].slice(4)) };
+    }
 
     /**
      * applyFsTree - build the folder tree and the storage numbers from
@@ -698,17 +748,16 @@ export class CommandToXRPMgr {
             "    print('PLUGINS null')\n" +
             "except Exception:\n" +
             "    print('PLUGINS ERR')\n";
-        // The end marker is written in a finally, so an error part way still
-        // ends the read at once (instead of waiting for the idle timeout).
-        const cmd = "import sys\ntry:\n" +
-            body.split('\n').map((l) => (l.length > 0 ? '    ' + l : l)).join('\n') +
-            "finally:\n    sys.stdout.write('" + DONE + "')\n";
+        const cmd = CommandToXRPMgr.oneWriteCmd(body, CommandToXRPMgr.OLD_BLE_DELAY_MS, DONE);
 
-        const lines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, DONE);
+        const { lines, ok } = this.takeVerifiedLines(
+            await this.connection?.writeUtilityCmdRaw(cmd, true, 1, DONE),
+        );
+        if (!ok) this.cmdLogger.warn('connect info arrived incomplete');
 
         let result: { versionLines: string[]; pluginsJson: string | null | undefined } | undefined;
-        const v = lines ? lines.indexOf('VERSION') : -1;
-        if (lines && lines.length >= 2 && lines[0].startsWith('OK') && v >= 2 && v + 5 < lines.length) {
+        const v = lines.indexOf('VERSION');
+        if (ok && v >= 2 && v + 5 < lines.length) {
             AppMgr.getInstance().emit(EventType.EVENT_FILESYS, this.applyFsTree(lines));
             const plugins = lines.find((l) => l.startsWith('PLUGINS '))?.slice(8);
             let pluginsJson: string | null | undefined = undefined;
@@ -739,9 +788,20 @@ export class CommandToXRPMgr {
         //window.setPercent(1, "Fetching filesystem...");
 
         //window.setPercent(25, "Fetching filesystem...");
-        const hiddenLines: string[] | undefined = await this.connection?.writeUtilityCmdRaw(CommandToXRPMgr.FS_TREE_CMD, true, 1);
+        // Read it again if it arrived incomplete (waiting longer each time)
+        let hiddenLines: string[] = [];
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            const cmd = CommandToXRPMgr.oneWriteCmd(
+                CommandToXRPMgr.FS_TREE_CMD,
+                CommandToXRPMgr.OLD_BLE_DELAY_MS * attempt,
+            );
+            const r = this.takeVerifiedLines(await this.connection?.writeUtilityCmdRaw(cmd, true, 1));
+            if (r.lines.length >= 2) hiddenLines = r.lines;
+            if (r.ok || !this.connection?.isConnected()) break;
+            this.cmdLogger.warn('file tree arrived incomplete, attempt ' + attempt);
+        }
 
-        if (hiddenLines != undefined && hiddenLines.length > 0) {
+        if (hiddenLines.length >= 2) {
             const fsData = this.applyFsTree(hiddenLines);
             if (notify) {
                 AppMgr.getInstance().emit(EventType.EVENT_FILESYS, fsData);
@@ -938,6 +998,28 @@ export class CommandToXRPMgr {
         }
 
 
+        // Bluetooth with the newer BLE code: write over the data channel (see
+        // BluetoothConnection.writeFileFast). Otherwise, or if that fails, over
+        // the REPL as below, which starts the file again from the beginning.
+        if (this.connection?.canWriteFileFast()) {
+            let written = false;
+            try {
+                written = await this.connection.writeFileFast(filePath, bytes, (fraction) => {
+                    if (usePercent) {
+                        AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, (3 + 97 * fraction).toString());
+                    }
+                });
+            } catch (err) {
+                this.cmdLogger.warn('fast file write error: ' + err);
+            }
+            if (written) {
+                await this.connection.getToNormalFromRaw(3);
+                this.BUSY = false;
+                return;
+            }
+            this.cmdLogger.warn('fast file write failed, writing over the REPL: ' + filePath);
+        }
+
         // https://forum.micropython.org/viewtopic.php?t=10659&p=58710
         const writeFileScript = "import micropython\n" +
             "import sys\n" +
@@ -1074,18 +1156,31 @@ export class CommandToXRPMgr {
         await this.getOnBoardFSTree();
     }
 
-    async getFileContents(filePath: string): Promise<number[]> {
+    /**
+     * getFileContents - read a file from the XRP
+     * @param usePercent - report progress with EVENT_PROGRESS (for ProgressDlg)
+     */
+    async getFileContents(filePath: string, usePercent: boolean = false): Promise<number[]> {
         if (this.BUSY == true) {
             return [];
         }
         this.BUSY = true;
+
+        let lastPercent = -1;
+        const onProgress = (fraction: number) => {
+            const percent = Math.floor(100 * fraction);
+            if (usePercent && percent !== lastPercent) {
+                lastPercent = percent;
+                AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, percent.toString());
+            }
+        };
 
         // Bluetooth with the newer BLE code: read over the data channel,
         // 3-6x faster than over the REPL (see BluetoothConnection.readFileFast).
         if (this.connection?.canReadFileFast()) {
             let data: Uint8Array | null = null;
             try {
-                data = await this.connection.readFileFast(filePath);
+                data = await this.connection.readFileFast(filePath, onProgress);
             } catch (err) {
                 this.cmdLogger.warn('fast file read error: ' + err);
             }
@@ -1107,20 +1202,38 @@ export class CommandToXRPMgr {
             "import time\n" +
             "chunk_size = 200\n" +
             "onboard_file = open('" + filePath + "', 'rb')\n" +
+            // "<size>|" goes out in the same write as the first data: the older
+            // BLE REPL can lose output when it comes in extra small writes
+            "head = (str(onboard_file.seek(0, 2)) + '|').encode()\n" +
+            "onboard_file.seek(0)\n" +
             "while True:\n" +
             "    data = onboard_file.read(chunk_size)\n" +
-            "    if not data:\n" +
+            "    if not data and not head:\n" +
             "        break\n" +
-            "    sys.stdout.buffer.write(data)\n" +
+            "    sys.stdout.buffer.write(head + data)\n" +
+            "    head = b''\n" +
             "    time.sleep(" + delayTime + ")\n" +
             //"    sys.stdout.write('read more')\n" +
             "onboard_file.close()\n" +
             "sys.stdout.write('###DONE READING FILE###')\n";
 
-        const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, "###DONE READING FILE###");
+        const progressTimer = setInterval(() => {
+            const text = this.connection?.getCollectedData() ?? '';
+            const head = /^OK(\d+)\|/.exec(text);
+            if (head && Number(head[1]) > 0) {
+                onProgress(Math.min(1, (text.length - head[0].length) / Number(head[1])));
+            }
+        }, 100);
+        let hiddenLines: string[] | undefined;
+        try {
+            hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, "###DONE READING FILE###");
+        } finally {
+            clearInterval(progressTimer);
+        }
         let lines = hiddenLines!.join('\r\n');
         if(lines.length > 0){ 
             lines = lines.slice(2, lines[0].length - 27);  // Get rid of 'OK' and '###DONE READING FILE###'
+            lines = lines.replace(/^\d+\|/, '');  // and the size
         }
 
         this.BUSY = false;
